@@ -541,24 +541,27 @@ async function flySok(leg) {
   const [a, b] = await Promise.all([flyStopp(leg.fra), flyStopp(leg.til)]);
   const start = new Date(`${leg.dato}T${leg.etter || "05:00"}:00`), slutt = new Date(`${leg.dato}T23:59:00`);
   const vindu = Math.max(60, Math.round((slutt - start) / 60000));
-  const d = await entur(`query($f:String!,$t:String!,$d:DateTime!,$w:Int!){ trip(from:{place:$f}, to:{place:$t}, dateTime:$d, searchWindow:$w, numTripPatterns:25, modes:{accessMode:foot, egressMode:foot, transportModes:[{transportMode:air}]}){ tripPatterns{ duration legs{ mode aimedStartTime aimedEndTime expectedStartTime expectedEndTime fromPlace{ name } toPlace{ name } line{ publicCode name authority{ name } operator{ name } } } } } }`,
+  const d = await entur(`query($f:String!,$t:String!,$d:DateTime!,$w:Int!){ trip(from:{place:$f}, to:{place:$t}, dateTime:$d, searchWindow:$w, numTripPatterns:25, modes:{accessMode:foot, egressMode:foot, transportModes:[{transportMode:air}]}){ tripPatterns{ duration legs{ mode aimedStartTime aimedEndTime expectedStartTime expectedEndTime fromPlace{ name } toPlace{ name } serviceJourney{ publicCode } line{ publicCode name authority{ name } operator{ name } } } } } }`,
     { f: a.id, t: b.id, d: start.toISOString(), w: vindu });
   const sett = new Set(), ut = [];
   for (const p of (d.trip && d.trip.tripPatterns) || []) {
     const fly = p.legs.filter(l => l.mode !== "foot");
     if (!fly.length || fly.some(l => l.mode !== "air")) continue;
-    const id = fly.map(l => (l.line && l.line.publicCode) + l.aimedStartTime).join("|"); if (sett.has(id)) continue; sett.add(id);
+    const id = fly.map(l => ((l.serviceJourney && l.serviceJourney.publicCode) || (l.line && l.line.name)) + l.aimedStartTime).join("|"); if (sett.has(id)) continue; sett.add(id);
     const dep = new Date(fly[0].aimedStartTime), arr = new Date(fly[fly.length - 1].aimedEndTime);
     if (dep < start || isoD(dep) !== leg.dato) continue;
     ut.push({
       dep, arr, min: Math.round((arr - dep) / 60000),
-      legs: fly.map(l => ({ nr: (l.line && (l.line.publicCode || l.line.name)) || "", sel: (l.line && ((l.line.operator && l.line.operator.name) || (l.line.authority && l.line.authority.name))) || "",
+      legs: fly.map(l => ({ nr: (l.serviceJourney && l.serviceJourney.publicCode) || (l.line && (l.line.publicCode || l.line.name)) || "", sel: (l.line && ((l.line.operator && l.line.operator.name) || (l.line.authority && l.line.authority.name))) || "",
         fra: l.fromPlace.name, til: l.toPlace.name, dep: new Date(l.aimedStartTime), arr: new Date(l.aimedEndTime) })),
       bytter: fly.slice(1).map((l, i) => ({ sted: fly[i].toPlace.name.replace(/ lufthavn.*$/i, ""), vent: Math.round((new Date(l.aimedStartTime) - new Date(fly[i].aimedEndTime)) / 60000) }))
     });
   }
-  ut.sort((x, y) => x.dep - y.dep || x.min - y.min);
-  return ut;
+  // Skjul forbindelser med flere bytter enn nødvendig (f.eks. via Trondheim og Oslo når det går via Tromsø)
+  const minBytter = Math.min(...ut.map(x => x.bytter.length), 9);
+  const valgt = ut.filter(x => x.bytter.length <= Math.max(1, minBytter));
+  valgt.sort((x, y) => x.dep - y.dep || x.min - y.min);
+  return valgt;
 }
 const flyTekst = r => `${r.legs.map(l => l.nr).filter(Boolean).join(" + ")} ${hmD(r.dep)}–${hmD(r.arr)}${r.bytter.length ? ` via ${r.bytter.map(b => b.sted).join(", ")}` : ""}`.trim();
 function flyLegs() { const D = plan.data; if (!Array.isArray(D.fly)) D.fly = []; return D.fly }
