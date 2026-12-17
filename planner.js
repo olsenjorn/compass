@@ -458,7 +458,7 @@ function setEnd(slutt) {
   if (nx && slutt.type === "hotell" && nx.start.type === "hotell") Object.assign(nx.start, { navn: slutt.navn, lat: slutt.lat, lon: slutt.lon });
   change();
 }
-let avtMode = false, delPlanArm = false, shareOpen = false, KOLL = null, flyMode = false;
+let avtMode = false, delPlanArm = false, shareOpen = false, KOLL = null, flyMode = false, flyOpen = store.get("kk_flyopen", false);
 function noteField(st, ro) {
   if (!window.KKInv || !st.uid) return "";
   const deltar = (st.deltakere || []).includes(me().epost);
@@ -521,6 +521,135 @@ function addDay() {
     : { type: "hjem", navn: home.adresse, lat: home.lat, lon: home.lon, kl: "07:00" };
   plan.data.dager.push(newDay(addDays(prev.dato, 1), s));
   active = plan.data.dager.length - 1; change();
+}
+
+/* ---------- flyreise: søk i flyavganger og korrespondanser (Entur, rutedata fra Avinor) ---------- */
+const flyRes = new Map();   // etappe-id -> { laster, feil, liste }
+const flyplass = kode => FLYPLASSER.find(f => f[0] === kode);
+const hmD = d => `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+const isoD = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+async function flyStopp(kode) {
+  const f = flyplass(kode); if (!f) throw new Error("ukjent flyplass " + kode);
+  const key = "air" + kode;
+  if (!EC.has(key)) EC.set(key, entur(`query($lat:Float!,$lon:Float!){ nearest(latitude:$lat, longitude:$lon, maximumDistance:6000, filterByModes:[air], filterByPlaceTypes:[stopPlace], first:1){ edges{ node{ place{ ... on StopPlace { id name } } } } } }`, { lat: f[2], lon: f[3] })
+    .then(d => { const e = d.nearest && d.nearest.edges[0]; if (!e) throw new Error(`fant ikke ${f[1]} i Entur`); return e.node.place })
+    .catch(e => { EC.delete(key); throw e }));
+  return EC.get(key);
+}
+// Alle flyforbindelser fra A til B på en dato fra et klokkeslett og ut dagen, direkte og med bytte
+async function flySok(leg) {
+  const [a, b] = await Promise.all([flyStopp(leg.fra), flyStopp(leg.til)]);
+  const start = new Date(`${leg.dato}T${leg.etter || "05:00"}:00`), slutt = new Date(`${leg.dato}T23:59:00`);
+  const vindu = Math.max(60, Math.round((slutt - start) / 60000));
+  const d = await entur(`query($f:String!,$t:String!,$d:DateTime!,$w:Int!){ trip(from:{place:$f}, to:{place:$t}, dateTime:$d, searchWindow:$w, numTripPatterns:25, modes:{accessMode:foot, egressMode:foot, transportModes:[{transportMode:air}]}){ tripPatterns{ duration legs{ mode aimedStartTime aimedEndTime expectedStartTime expectedEndTime fromPlace{ name } toPlace{ name } line{ publicCode name authority{ name } operator{ name } } } } } }`,
+    { f: a.id, t: b.id, d: start.toISOString(), w: vindu });
+  const sett = new Set(), ut = [];
+  for (const p of (d.trip && d.trip.tripPatterns) || []) {
+    const fly = p.legs.filter(l => l.mode !== "foot");
+    if (!fly.length || fly.some(l => l.mode !== "air")) continue;
+    const id = fly.map(l => (l.line && l.line.publicCode) + l.aimedStartTime).join("|"); if (sett.has(id)) continue; sett.add(id);
+    const dep = new Date(fly[0].aimedStartTime), arr = new Date(fly[fly.length - 1].aimedEndTime);
+    if (dep < start || isoD(dep) !== leg.dato) continue;
+    ut.push({
+      dep, arr, min: Math.round((arr - dep) / 60000),
+      legs: fly.map(l => ({ nr: (l.line && (l.line.publicCode || l.line.name)) || "", sel: (l.line && ((l.line.operator && l.line.operator.name) || (l.line.authority && l.line.authority.name))) || "",
+        fra: l.fromPlace.name, til: l.toPlace.name, dep: new Date(l.aimedStartTime), arr: new Date(l.aimedEndTime) })),
+      bytter: fly.slice(1).map((l, i) => ({ sted: fly[i].toPlace.name.replace(/ lufthavn.*$/i, ""), vent: Math.round((new Date(l.aimedStartTime) - new Date(fly[i].aimedEndTime)) / 60000) }))
+    });
+  }
+  ut.sort((x, y) => x.dep - y.dep || x.min - y.min);
+  return ut;
+}
+const flyTekst = r => `${r.legs.map(l => l.nr).filter(Boolean).join(" + ")} ${hmD(r.dep)}–${hmD(r.arr)}${r.bytter.length ? ` via ${r.bytter.map(b => b.sted).join(", ")}` : ""}`.trim();
+function flyLegs() { const D = plan.data; if (!Array.isArray(D.fly)) D.fly = []; return D.fly }
+function nyEtappe(fra, til, dato) { return { id: Math.random().toString(36).slice(2, 9), fra, til, dato, etter: "05:00" } }
+function dagForDato(dt, startFor) {
+  const D = plan.data; let i = D.dager.findIndex(x => x.dato === dt);
+  if (i < 0) {
+    const home = homeOf();
+    D.dager.push(newDay(dt, startFor || { type: "hjem", navn: home.adresse, lat: home.lat, lon: home.lon, kl: "07:00" }));
+    D.dager.sort((x, y) => x.dato.localeCompare(y.dato)); i = D.dager.findIndex(x => x.dato === dt);
+  }
+  return i;
+}
+function brukLanding(leg, r) {
+  const f = flyplass(leg.til), dt = isoD(r.arr), i = dagForDato(dt), d = plan.data.dager[i];
+  d.start = { type: "fly", flyplass: f[0], navn: f[1], lat: f[2], lon: f[3], kl: hmD(r.arr), transport: (d.start && d.start.transport) || prof().flyTransport || "leiebil", flyInfo: flyTekst(r) };
+  leg.valgt = { txt: flyTekst(r), dep: hmD(r.dep), arr: hmD(r.arr) };
+  overview = false; active = i; flash(`Dag ${i + 1} (${dato(dt)}) starter nå med landing på ${f[1]} kl. ${hmD(r.arr)}.`); change();
+}
+function brukAvgang(leg, r) {
+  const f = flyplass(leg.fra), dt = isoD(r.dep), i = dagForDato(dt), d = plan.data.dager[i];
+  d.slutt = { type: "fly", navn: f[1], kode: f[0], lat: f[2], lon: f[3], avgang: hmD(r.dep), transport: (d.slutt && d.slutt.transport) || prof().flyTransport || "leiebil", flyInfo: flyTekst(r) };
+  leg.valgt = { txt: flyTekst(r), dep: hmD(r.dep), arr: hmD(r.arr) };
+  overview = false; active = i; flash(`Dag ${i + 1} (${dato(dt)}) avsluttes nå med flyet fra ${f[1]} kl. ${hmD(r.dep)}.`); change();
+}
+async function sokEtappe(leg) {
+  flyRes.set(leg.id, { laster: true }); render();
+  try { flyRes.set(leg.id, { liste: await flySok(leg) }) }
+  catch (e) { flyRes.set(leg.id, { feil: e.message || String(e) }) }
+  render();
+}
+function flyPanelHtml(ro) {
+  if (!flyOpen) return "";
+  const L = flyLegs(), opt = v => FLYPLASSER.map(f => `<option value="${f[0]}" ${v === f[0] ? "selected" : ""}>${esc(f[1].replace(/ lufthavn.*$/i, ""))} (${f[0]})</option>`).join("");
+  const resHtml = leg => {
+    const R = flyRes.get(leg.id); if (!R) return leg.valgt ? `<div class="flyvalgt">Valgt: ${esc(leg.valgt.txt)}</div>` : "";
+    if (R.laster) return `<div class="status">Søker etter fly …</div>`;
+    if (R.feil) return `<div class="status">Fikk ikke søkt: ${esc(R.feil)}</div>`;
+    if (!R.liste.length) return `<div class="status">Fant ingen flyforbindelser ${esc(dato(leg.dato))} etter kl. ${esc(leg.etter || "05:00")}. Prøv en annen dato.</div>`;
+    return `<ul class="flylist">${R.liste.map((r, j) => `<li class="${leg.valgt && leg.valgt.txt === flyTekst(r) ? "valgt" : ""}">
+        <div class="flytid"><b>${hmD(r.dep)} → ${hmD(r.arr)}</b><span>${dur(r.min)}${r.bytter.length ? ` · ${r.bytter.length} bytte` : " · direkte"}</span></div>
+        <div class="flyinfo">${r.legs.map(l => `<span class="flynr">${esc(l.nr)}</span> ${esc(l.fra.replace(/ lufthavn.*$/i, ""))} ${hmD(l.dep)} → ${esc(l.til.replace(/ lufthavn.*$/i, ""))} ${hmD(l.arr)}${l.sel ? ` <span class="mut">${esc(l.sel)}</span>` : ""}`).join("<br>")}
+          ${r.bytter.map(b => `<div class="${b.vent < 35 ? "late" : "mut"}">Bytte i ${esc(b.sted)}: ${dur(b.vent)}${b.vent < 35 ? " – kort tid" : ""}</div>`).join("")}</div>
+        ${ro ? "" : `<div class="flyknapp"><button type="button" class="btn sm" data-flyland="${leg.id}:${j}" title="Dagen starter med landing">Start dag ${esc(dato(isoD(r.arr)))}</button><button type="button" class="btn sm" data-flyavg="${leg.id}:${j}" title="Dagen avsluttes på flyplassen">Avslutt dag ${esc(dato(isoD(r.dep)))}</button></div>`}
+      </li>`).join("")}</ul>`;
+  };
+  return `<div class="flypanel">
+    <div class="mut">Legg inn reisen etappe for etappe og søk. Du får direkte fly og korrespondanser med byttetid. Velg «Start dag» for landingen dagen begynner med, og «Avslutt dag» for flyet du skal rekke. Pris og ledige plasser sjekker du hos flyselskapet.</div>
+    ${ro ? "" : `<div class="plrow small wrap"><label>Hele reisen <input id="flyKjede" placeholder="F.eks. TOS BOO ALF TOS" autocomplete="off"></label><button type="button" class="btn sm" id="flyKjedeBtn">Lag etapper</button></div>`}
+    ${L.map((leg, i) => `<div class="flyleg">
+      <div class="plrow small wrap"><b>Etappe ${i + 1}</b>
+        <select data-flyf="${leg.id}:fra" ${ro} aria-label="Fra">${opt(leg.fra)}</select> →
+        <select data-flyf="${leg.id}:til" ${ro} aria-label="Til">${opt(leg.til)}</select>
+        <input type="date" data-flyf="${leg.id}:dato" value="${esc(leg.dato)}" ${ro} aria-label="Dato">
+        <label>etter <input type="time" data-flyf="${leg.id}:etter" value="${esc(leg.etter || "05:00")}" ${ro}></label>
+        <button type="button" class="btn sm pri" data-flysok="${leg.id}">Søk</button>
+        ${ro ? "" : `<button type="button" class="btn sm" data-flydel="${leg.id}" aria-label="Fjern etappen">×</button>`}</div>
+      ${resHtml(leg)}</div>`).join("")}
+    ${ro ? "" : `<button type="button" class="btn sm" id="flyAdd">+ Etappe</button>`}
+    <div class="dsrc mut">Rutetider: Entur (Avinor). Viser planlagte tider; sjekk forsinkelser og innsjekk på reisedagen.</div>
+  </div>`;
+}
+function bindFly() {
+  if ($("plFlyTog")) $("plFlyTog").onclick = () => { flyOpen = !flyOpen; store.set("kk_flyopen", flyOpen); render() };
+  if (!flyOpen) return;
+  const L = flyLegs(), finn = id => L.find(x => x.id === id);
+  document.querySelectorAll("#planner [data-flysok]").forEach(b => b.onclick = () => { const leg = finn(b.dataset.flysok); if (leg) sokEtappe(leg) });
+  if (readonly) return;
+  document.querySelectorAll("#planner [data-flyf]").forEach(el => el.onchange = () => {
+    const [id, f] = el.dataset.flyf.split(":"), leg = finn(id); if (!leg) return;
+    leg[f] = el.value; delete leg.valgt; flyRes.delete(id); scheduleSave(); render();
+  });
+  document.querySelectorAll("#planner [data-flydel]").forEach(b => b.onclick = () => { const i = L.findIndex(x => x.id === b.dataset.flydel); if (i >= 0) { flyRes.delete(L[i].id); L.splice(i, 1); scheduleSave(); render() } });
+  const hent = v => { const [id, j] = v.split(":"), leg = finn(id), R = flyRes.get(id); return leg && R && R.liste ? [leg, R.liste[+j]] : [] };
+  document.querySelectorAll("#planner [data-flyland]").forEach(b => b.onclick = () => { const [leg, r] = hent(b.dataset.flyland); if (r) brukLanding(leg, r) });
+  document.querySelectorAll("#planner [data-flyavg]").forEach(b => b.onclick = () => { const [leg, r] = hent(b.dataset.flyavg); if (r) brukAvgang(leg, r) });
+  if ($("flyAdd")) $("flyAdd").onclick = () => {
+    const last = L[L.length - 1], f0 = plan.data.dager[0];
+    L.push(last ? nyEtappe(last.til, last.fra, addDays(last.dato, 1)) : nyEtappe("TOS", "BOO", (f0 && f0.dato) || addDays(isoD(new Date()), 1)));
+    scheduleSave(); render();
+  };
+  if ($("flyKjedeBtn")) $("flyKjedeBtn").onclick = () => {
+    const ord = ($("flyKjede").value || "").split(/[\s,>→–-]+/).map(x => x.trim()).filter(Boolean);
+    const koder = ord.map(o => { const u = o.toUpperCase(), l = o.toLowerCase(); const f = FLYPLASSER.find(x => x[0] === u) || FLYPLASSER.find(x => x[1].toLowerCase().startsWith(l)); return f && f[0] });
+    if (koder.length < 2 || koder.some(k => !k)) { flash("Skriv flyplassene i rekkefølge, f.eks. «TOS BOO ALF TOS» eller «Tromsø Bodø Alta Tromsø»."); return }
+    const f0 = plan.data.dager[0]; let dt = (f0 && f0.dato) || addDays(isoD(new Date()), 1);
+    L.splice(0, L.length); flyRes.clear();
+    for (let i = 0; i < koder.length - 1; i++) { L.push(nyEtappe(koder[i], koder[i + 1], dt)); dt = addDays(dt, 1) }
+    scheduleSave(); render();
+    L.forEach(leg => sokEtappe(leg));
+  };
 }
 
 /* ---------- hotell ---------- */
@@ -831,7 +960,7 @@ function render() {
   const ro = readonly ? "disabled" : "";
   P.innerHTML = `
   <div class="plhead">
-    <div class="plrow"><select id="plPick" aria-label="Velg rute"></select><button type="button" class="btn" id="plNew">Ny rute</button><button type="button" class="btn" id="plIcs" title="Last ned som kalenderfil for Outlook">Til Outlook</button><button type="button" class="btn" id="plPdf" title="Last ned oppsummering som PDF">PDF</button>${plan.id && isOwner() ? `<button type="button" class="btn" id="plShare" aria-pressed="${shareOpen}">Del${(plan.delt_med || []).length ? ` (${plan.delt_med.length})` : ""}</button>` : ""}${isOwner() ? `<button type="button" class="btn danger" id="plDel" title="Slett hele ruta">${delPlanArm ? "Trykk igjen for å slette" : "Slett rute"}</button>` : ""}</div>
+    <div class="plrow"><select id="plPick" aria-label="Velg rute"></select><button type="button" class="btn" id="plNew">Ny rute</button><button type="button" class="btn" id="plIcs" title="Last ned som kalenderfil for Outlook">Til Outlook</button><button type="button" class="btn" id="plPdf" title="Last ned oppsummering som PDF">PDF</button><button type="button" class="btn" id="plFlyTog" aria-pressed="${flyOpen}" title="Søk etter flyavganger og korrespondanser">✈ Flyreise</button>${plan.id && isOwner() ? `<button type="button" class="btn" id="plShare" aria-pressed="${shareOpen}">Del${(plan.delt_med || []).length ? ` (${plan.delt_med.length})` : ""}</button>` : ""}${isOwner() ? `<button type="button" class="btn danger" id="plDel" title="Slett hele ruta">${delPlanArm ? "Trykk igjen for å slette" : "Slett rute"}</button>` : ""}</div>
     ${shareHtml()}
     ${window.KKInv ? window.KKInv.html({ pendingOnly: true }) : ""}
     <div class="plrow"><input id="plTitle" class="pltitle" value="${esc(plan.tittel)}" aria-label="Navn på ruten" ${ro}></div>
@@ -842,6 +971,7 @@ function render() {
       <label class="chk"><input type="checkbox" id="plPause" ${D.pause ? "checked" : ""} ${ro}> 30 min pause per 4 t kjøring</label>
       <label title="Brukes når ruteplanen for fergen ikke finnes">Ventetid ferge uten ruteplan <input type="number" id="plFerge" min="0" step="5" value="${+D.fergeVent || 0}" ${ro}> min</label>
     </div>
+    ${flyPanelHtml(ro)}
     <div class="plsum">${D.dager.length} dag${D.dager.length > 1 ? "er" : ""} · ${tot.v} besøk · ${km(tot.km)} · kjøring ${dur(tot.drive)} <span class="status" id="plStatus"></span></div>
     <div class="pltabs" role="tablist"><button type="button" class="chip ovbtn" id="plOverview" aria-pressed="${overview}">Hele ruta</button>${D.dager.map((d, i) => `<button type="button" role="tab" class="chip" data-day="${i}" aria-pressed="${!overview && i === active}"><span class="dot" style="background:${dayColor(i)}"></span>Dag ${i + 1} · ${esc(dato(d.dato))}</button>`).join("")}${readonly ? "" : `<button type="button" class="chip add" id="plAddDay">+ Dag</button>`}</div>
   </div>
@@ -886,7 +1016,7 @@ function legHtml(L, si, ro, veg) {
 function dayHtml(d, c, ro) {
   const it = c ? c.items : null;
   const s = d.start;
-  const startLbl = s.type === "fly" ? `Landing ${esc(s.flyplass || "")} ${esc(s.kl)} · ${s.transport === "taxi" ? "taxi" : "leiebil"}, kjører ${hm(it ? it[0].t : null)}` : `Avreise ${esc(s.kl)}`;
+  const startLbl = s.type === "fly" ? `Landing ${esc(s.flyplass || "")} ${esc(s.kl)}${s.flyInfo ? ` (${esc(s.flyInfo)})` : ""} · ${s.transport === "taxi" ? "taxi" : "leiebil"}, kjører ${hm(it ? it[0].t : null)}` : `Avreise ${esc(s.kl)}`;
   let h = `<div class="day">
     <div class="plrow small"><label>Dato <input type="date" id="dDate" value="${esc(d.dato)}" ${ro}></label>${!ro && plan.data.dager.length > 1 ? `<button type="button" class="linkbtn" id="dDel">Fjern dagen</button>` : ""}</div>
     <div class="step start"><span class="pn start">${SYM[s.type] || "S"}</span><div class="sbody"><b>${s.type === "fly" ? "Fly" : s.type === "hotell" ? "Fra hotell" : "Hjemmefra"}</b><div class="mut">${startLbl}</div><div class="plrow wrap">${startHtml(d, ro)}</div></div></div>`;
@@ -969,6 +1099,7 @@ function dayHtml(d, c, ro) {
       h += legHtml(end.leg, "e", ro, end.veg);
       h += `<div class="step end"><span class="pn end">${end.n}</span><div class="sbody"><b>${d.slutt.type === "hjem" ? "Hjem" : esc(d.slutt.navn)}</b><div class="mut">Ankomst ${hm(end.arr)}${d.slutt.adr ? " · " + esc(d.slutt.adr) : ""}${end.senest != null ? ` · må være der senest ${hm(end.senest)}` : ""}</div>
         ${d.slutt.type === "fly" ? `${end.margin != null ? (end.margin < 0 ? `<div class="late">Rekker ikke flyet: ${dur(-end.margin)} for sent.</div>` : `<div class="mut">Margin ${dur(end.margin)} før flyet går.</div>`) : ""}
+        ${d.slutt.flyInfo ? `<div class="mut">✈ ${esc(d.slutt.flyInfo)}</div>` : ""}
         <div class="plrow small wrap"><label>Flyet går kl. <input type="time" id="flyKl" value="${esc(d.slutt.avgang || "")}" ${ro}></label>
           <label>Til flyplassen <select id="flyTr" ${ro}><option value="leiebil" ${(d.slutt.transport || "leiebil") === "leiebil" ? "selected" : ""}>Levere leiebil (60 min før)</option><option value="taxi" ${d.slutt.transport === "taxi" ? "selected" : ""}>Taxi / blir satt av (45 min før)</option></select></label></div>` : ""}
         ${ro ? "" : `<button type="button" class="linkbtn" id="dEndRm">Fjern</button>`}</div></div>`;
@@ -1026,6 +1157,7 @@ function bind() {
   };
   $("plOverview").onclick = () => { overview = !overview; hotelMode = false; clearHotels(); render(); drawPlan(); fitDay() };
   $("plNew").onclick = () => { plan = newPlan(); plan.laget_av = me().epost; readonly = false; active = 0; computed = []; recompute(); };
+  bindFly();
   if (readonly) { document.querySelectorAll("#planner [data-day]").forEach(b => b.onclick = () => { overview = false; active = +b.dataset.day; hotelMode = false; render(); drawPlan(); fitDay() }); return }
   $("plTitle").oninput = e => { plan.tittel = e.target.value; scheduleSave() };
   $("plMin").onchange = e => { D.besokMin = Math.max(5, +e.target.value || 60); scheduleSave() };
@@ -1051,7 +1183,7 @@ function bind() {
     if (t === "fly") { const f = FLYPLASSER[0]; d.start = { type: "fly", flyplass: f[0], navn: f[1], lat: f[2], lon: f[3], kl: "08:00", transport: "leiebil" } }
     change();
   };
-  $("stKl").onchange = e => { d.start.kl = e.target.value; change() };
+  $("stKl").onchange = e => { d.start.kl = e.target.value; delete d.start.flyInfo; change() };
   if ($("stFly")) $("stFly").onchange = e => { const f = FLYPLASSER.find(x => x[0] === e.target.value); Object.assign(d.start, { flyplass: f[0], navn: f[1], lat: f[2], lon: f[3] }); change() };
   if ($("stTrans")) $("stTrans").onchange = e => { d.start.transport = e.target.value; change() };
   if ($("stNavn")) $("stNavn").onchange = async e => {
@@ -1119,7 +1251,7 @@ function bind() {
   if ($("dHotel")) $("dHotel").onclick = () => hotelMode ? (hotelMode = false, clearHotels(), render()) : showHotels();
   if ($("dFly")) $("dFly").onclick = () => { flyMode = !flyMode; hotelMode = false; clearHotels(); render() };
   document.querySelectorAll("#planner [data-fly]").forEach(b => b.onclick = () => { const f = FLYPLASSER.find(x => x[0] === b.dataset.fly); if (!f) return; flyMode = false; setEnd({ type: "fly", navn: f[1], kode: f[0], lat: f[2], lon: f[3], avgang: (d.slutt && d.slutt.avgang) || "", transport: (d.slutt && d.slutt.transport) || prof().flyTransport || "leiebil" }) });
-  if ($("flyKl")) $("flyKl").onchange = e => { d.slutt.avgang = e.target.value; change() };
+  if ($("flyKl")) $("flyKl").onchange = e => { d.slutt.avgang = e.target.value; delete d.slutt.flyInfo; change() };
   if ($("flyTr")) $("flyTr").onchange = e => { d.slutt.transport = e.target.value; change() };
   if ($("dHome")) $("dHome").onclick = () => { const home = homeOf(); setEnd({ type: "hjem", navn: home.adresse, lat: home.lat, lon: home.lon }) };
   if ($("dEndRm")) $("dEndRm").onclick = () => { const was = d.slutt; d.slutt = null; hotelMode = false; clearHotels(); flash(was && was.type === "hotell" ? `${was.navn || "Hotellet"} er fjernet fra dagen.` : "Slutten av dagen er fjernet."); change() };
