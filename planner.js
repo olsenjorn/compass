@@ -1399,14 +1399,58 @@ async function exportPdf() {
   doc.text(`Kundekart Nord · Lindab · ${dato(first.dato)}${D.dager.length > 1 ? " – " + dato(last.dato) : ""} · laget av ${kollNavn(plan.laget_av)}${plan.laget_av === me().epost && prof().telefon ? ` (${prof().telefon})` : ""}`, 14, 25);
   doc.text(`${D.dager.length} dag${D.dager.length > 1 ? "er" : ""} · ${tot.v} kundebesøk · ${Math.round(tot.km)} km · kjøring ${dur(tot.drive)}${(plan.delt_med || []).length ? " · delt med " + plan.delt_med.map(kollNavn).join(", ") : ""}`, 14, 30.5);
   let y = 38;
-  D.dager.forEach((d, i) => {
-    const c = computed[i], s0 = sum[i]; if (!c || !s0) return;
+  // Fly og hotell samlet øverst
+  const FL = Array.isArray(D.fly) ? D.fly.filter(l => l.valgt) : [];
+  const flyNavn = k => { const f = flyplass(k); return f ? f[1].replace(/ lufthavn.*$/i, "") : k };
+  const flyFor = info => info ? FL.find(l => l.valgt.txt === info) : null;
+  const flyNr = l => l.valgt.txt.split(" ").filter(w => /^[A-Z0-9]{2}\d{1,4}$/.test(w)).join(" + ");
+  const via = l => { const m = l.valgt.txt.match(/ via (.+)$/); return m ? m[1] : "" };
+  if (FL.length) {
+    const rader = [];
+    FL.forEach((l, j) => {
+      rader.push([dato(l.valgt.depDato), `Fly ${flyNr(l)}`, `${flyNavn(l.fra)} ${l.valgt.dep} → ${flyNavn(l.til)} ${l.valgt.arr}${via(l) ? `\nBytte i ${via(l)}` : ""}`, ""]);
+      const nx = FL[j + 1];
+      if (nx) {
+        const netter = Math.max(0, Math.round((new Date(nx.valgt.depDato + "T12:00") - new Date(l.valgt.arrDato + "T12:00")) / 864e5));
+        rader.push(["", netter ? `Hotell ${flyNavn(l.til)}` : `Opphold ${flyNavn(l.til)}`, netter ? `${l.hotell ? l.hotell.navn : "Ikke valgt"} · ${netter} ${netter === 1 ? "natt" : "netter"}${l.hotell && l.hotell.adr ? "\n" + l.hotell.adr : ""}` : "Samme dag videre", (l.transport || prof().flyTransport || "leiebil") === "taxi" ? "Drosje" : "Leiebil"]);
+      }
+    });
+    doc.setFont("helvetica", "bold"); doc.setFontSize(12); doc.setTextColor(...BLUE); doc.text("Fly og hotell", 14, y);
+    doc.autoTable({ startY: y + 3, head: [["Dato", "Hva", "Detaljer", "Rundt i byen"]], body: rader,
+      styles: { font: "helvetica", fontSize: 8.5, cellPadding: 1.8, valign: "top", lineColor: [220, 225, 232], lineWidth: .1 },
+      headStyles: { fillColor: BLUE, textColor: 255, fontStyle: "bold" }, columnStyles: { 0: { cellWidth: 26 }, 1: { cellWidth: 42, fontStyle: "bold" }, 2: { cellWidth: 86 }, 3: { cellWidth: 28 } },
+      margin: { left: 14, right: 14 }, alternateRowStyles: { fillColor: [245, 247, 250] } });
+    y = doc.lastAutoTable.finalY + 10;
+  }
+  const minHjem = plan.laget_av === me().epost;   // hjemmeadressen er bare kjent for den som laget ruta
+  for (let i = 0; i < D.dager.length; i++) {
+    const d = D.dager[i];
+    const c = computed[i], s0 = sum[i]; if (!c || !s0) continue;
     if (y > 250) { doc.addPage(); y = 18 }
     doc.setFont("helvetica", "bold"); doc.setFontSize(12); doc.setTextColor(...BLUE);
     doc.text(`Dag ${i + 1} · ${dato(d.dato)}`, 14, y);
     doc.setFont("helvetica", "normal"); doc.setFontSize(9); doc.setTextColor(80);
     doc.text(`Fra ${s0.fra} kl. ${hm(s0.start)} · ${c.visits} besøk · ${Math.round(c.km)} km · kjøring ${dur(c.driveMin)} · ferdig ${hm(c.end)}`, 14, y + 5);
     const rows = [];
+    const st0 = d.start;
+    if (st0.type === "fly") {
+      const l = flyFor(st0.flyInfo), tr = st0.transport === "taxi" ? "drosje" : "leiebil";
+      if (l) {
+        // Første flyreise: drosje hjemmefra til flyplassen
+        if (FL.indexOf(l) === 0 && minHjem) {
+          const h = homeOf(), f = flyplass(l.fra);
+          let kj = null; try { kj = f && h && h.lat != null ? await leg([h.lat, h.lon], [f[2], f[3]]) : null } catch (e) { }
+          const dep = toMin(l.valgt.dep), paa = dep - FLY_RETUR.taxi, hent = kj ? paa - Math.ceil(kj.min / 5) * 5 : null;
+          rows.push([hent != null ? `ca. ${hm(hent)}` : "", "Drosje hjemmefra", `${h.adresse || "Hjemme"}\n→ ${f ? f[1] : l.fra}`, `På flyplassen senest ${hm(paa)}`, kj ? `${dur(kj.min)}, ${Math.round(kj.km)} km` : ""]);
+        }
+        rows.push([`${l.valgt.dep}–${l.valgt.arr}`, `Fly ${flyNr(l)}`, `${flyNavn(l.fra)} → ${flyNavn(l.til)}${via(l) ? `\nBytte i ${via(l)}` : ""}`, "", ""]);
+      }
+      rows.push([`${st0.kl}`, `Landing ${st0.navn ? st0.navn.replace(/ lufthavn.*$/i, "") : st0.flyplass}`, st0.navn || "", tr === "drosje" ? "Drosje videre" : "Henter leiebil", ""]);
+    } else if (st0.type === "hotell") {
+      rows.push([`${st0.kl}`, `Start fra ${st0.navn || "hotellet"}`, st0.adr || "", "", ""]);
+    } else if (st0.type === "hjem" && minHjem) {
+      rows.push([`${st0.kl}`, "Start hjemmefra", st0.navn || "", "", ""]);
+    }
     c.items.forEach(x => {
       if (x.kind === "start") return;
       const L = x.leg;
@@ -1425,7 +1469,7 @@ async function exportPdf() {
       } else if (x.kind === "lunsj") {
         rows.push([`${hm(x.begin)}–${hm(x.end)}`, x.underveis ? "Lunsj (underveis)" : "Lunsj", "", "", ""]);
       } else if (x.kind === "slutt") {
-        rows.push([`ank. ${hm(x.arr)}`, d.slutt.type === "hjem" ? "Hjem" : d.slutt.type === "fly" ? `Fly fra ${d.slutt.navn}${d.slutt.avgang ? "\nAvgang kl. " + d.slutt.avgang : ""}` : (d.slutt.navn || "Hotell"), d.slutt.adr || "", x.senest != null ? (x.margin < 0 ? `For sent (${dur(-x.margin)})` : `Senest ${hm(x.senest)}`) : "", [drive, ferge].filter(Boolean).join("\n")]);
+        rows.push([`ank. ${hm(x.arr)}`, d.slutt.type === "hjem" ? "Hjem" : d.slutt.type === "fly" ? (() => { const l = flyFor(d.slutt.flyInfo); return l ? `Fly ${flyNr(l)}\n${flyNavn(l.fra)} ${l.valgt.dep} → ${flyNavn(l.til)} ${l.valgt.arr}${via(l) ? `\nBytte i ${via(l)}` : ""}` : `Fly fra ${d.slutt.navn}${d.slutt.avgang ? "\nAvgang kl. " + d.slutt.avgang : ""}` })() : (d.slutt.type === "hotell" ? `Hotell: ${d.slutt.navn || "ikke valgt"}` : (d.slutt.navn || "Hotell")), d.slutt.adr || "", x.senest != null ? (x.margin < 0 ? `For sent (${dur(-x.margin)})` : `Senest ${hm(x.senest)}`) : "", [drive, ferge].filter(Boolean).join("\n")]);
       }
     });
     doc.autoTable({
@@ -1436,7 +1480,7 @@ async function exportPdf() {
       margin: { left: 14, right: 14 }, alternateRowStyles: { fillColor: [245, 247, 250] }
     });
     y = doc.lastAutoTable.finalY + 10;
-  });
+  }
   const pages = doc.internal.getNumberOfPages();
   for (let p = 1; p <= pages; p++) { doc.setPage(p); doc.setFontSize(8); doc.setTextColor(140); doc.text(`Utskrevet ${new Date().toLocaleString("nb-NO")} · side ${p} av ${pages}`, W - 14, 290, { align: "right" }) }
   doc.save((plan.tittel || "rute").replace(/[^\p{L}\p{N} _-]+/gu, "").trim().replace(/\s+/g, "_") + ".pdf");
