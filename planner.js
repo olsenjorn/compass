@@ -1408,7 +1408,7 @@ async function exportPdf() {
   if (FL.length) {
     const rader = [];
     FL.forEach((l, j) => {
-      rader.push([dato(l.valgt.depDato), `Fly ${flyNr(l)}`, `${flyNavn(l.fra)} ${l.valgt.dep} → ${flyNavn(l.til)} ${l.valgt.arr}${via(l) ? `\nBytte i ${via(l)}` : ""}`, ""]);
+      rader.push([dato(l.valgt.depDato), `Fly ${flyNr(l)}`, `${flyNavn(l.fra)} ${l.valgt.dep} til ${flyNavn(l.til)} ${l.valgt.arr}${via(l) ? `\nBytte i ${via(l)}` : ""}`, ""]);
       const nx = FL[j + 1];
       if (nx) {
         const netter = Math.max(0, Math.round((new Date(nx.valgt.depDato + "T12:00") - new Date(l.valgt.arrDato + "T12:00")) / 864e5));
@@ -1430,7 +1430,8 @@ async function exportPdf() {
     doc.setFont("helvetica", "bold"); doc.setFontSize(12); doc.setTextColor(...BLUE);
     doc.text(`Dag ${i + 1} · ${dato(d.dato)}`, 14, y);
     doc.setFont("helvetica", "normal"); doc.setFontSize(9); doc.setTextColor(80);
-    doc.text(`Fra ${s0.fra} kl. ${hm(s0.start)} · ${c.visits} besøk · ${Math.round(c.km)} km · kjøring ${dur(c.driveMin)} · ferdig ${hm(c.end)}`, 14, y + 5);
+    const startTxt = d.start.type === "fly" ? `Landing ${flyNavn(d.start.flyplass) || d.start.navn} kl. ${d.start.kl}` : d.start.type === "hotell" ? `Fra ${d.start.navn || "hotellet"} kl. ${d.start.kl}` : `Hjemmefra kl. ${d.start.kl}`;
+    doc.text(`${startTxt} · ${c.visits} besøk · ${Math.round(c.km)} km · kjøring ${dur(c.driveMin)} · ferdig ${hm(c.end)}`, 14, y + 5);
     const rows = [];
     const st0 = d.start;
     if (st0.type === "fly") {
@@ -1441,9 +1442,9 @@ async function exportPdf() {
           const h = homeOf(), f = flyplass(l.fra);
           let kj = null; try { kj = f && h && h.lat != null ? await leg([h.lat, h.lon], [f[2], f[3]]) : null } catch (e) { }
           const dep = toMin(l.valgt.dep), paa = dep - FLY_RETUR.taxi, hent = kj ? paa - Math.ceil(kj.min / 5) * 5 : null;
-          rows.push([hent != null ? `ca. ${hm(hent)}` : "", "Drosje hjemmefra", `${h.adresse || "Hjemme"}\n→ ${f ? f[1] : l.fra}`, `På flyplassen senest ${hm(paa)}`, kj ? `${dur(kj.min)}, ${Math.round(kj.km)} km` : ""]);
+          rows.push([hent != null ? `ca. ${hm(hent)}` : "", "Drosje hjemmefra", `${h.adresse || "Hjemme"}\ntil ${f ? f[1] : l.fra}`, `På flyplassen senest ${hm(paa)}`, kj ? `${dur(kj.min)}, ${Math.round(kj.km)} km` : ""]);
         }
-        rows.push([`${l.valgt.dep}–${l.valgt.arr}`, `Fly ${flyNr(l)}`, `${flyNavn(l.fra)} → ${flyNavn(l.til)}${via(l) ? `\nBytte i ${via(l)}` : ""}`, "", ""]);
+        rows.push([`${l.valgt.dep}–${l.valgt.arr}`, `Fly ${flyNr(l)}`, `${flyNavn(l.fra)} til ${flyNavn(l.til)}${via(l) ? `\nBytte i ${via(l)}` : ""}`, "", ""]);
       }
       rows.push([`${st0.kl}`, `Landing ${st0.navn ? st0.navn.replace(/ lufthavn.*$/i, "") : st0.flyplass}`, st0.navn || "", tr === "drosje" ? "Drosje videre" : "Henter leiebil", ""]);
     } else if (st0.type === "hotell") {
@@ -1469,7 +1470,7 @@ async function exportPdf() {
       } else if (x.kind === "lunsj") {
         rows.push([`${hm(x.begin)}–${hm(x.end)}`, x.underveis ? "Lunsj (underveis)" : "Lunsj", "", "", ""]);
       } else if (x.kind === "slutt") {
-        rows.push([`ank. ${hm(x.arr)}`, d.slutt.type === "hjem" ? "Hjem" : d.slutt.type === "fly" ? (() => { const l = flyFor(d.slutt.flyInfo); return l ? `Fly ${flyNr(l)}\n${flyNavn(l.fra)} ${l.valgt.dep} → ${flyNavn(l.til)} ${l.valgt.arr}${via(l) ? `\nBytte i ${via(l)}` : ""}` : `Fly fra ${d.slutt.navn}${d.slutt.avgang ? "\nAvgang kl. " + d.slutt.avgang : ""}` })() : (d.slutt.type === "hotell" ? `Hotell: ${d.slutt.navn || "ikke valgt"}` : (d.slutt.navn || "Hotell")), d.slutt.adr || "", x.senest != null ? (x.margin < 0 ? `For sent (${dur(-x.margin)})` : `Senest ${hm(x.senest)}`) : "", [drive, ferge].filter(Boolean).join("\n")]);
+        rows.push([d.slutt.type === "fly" ? `på flyplassen\n${hm(x.arr)}` : `ank. ${hm(x.arr)}`, d.slutt.type === "hjem" ? "Hjem" : d.slutt.type === "fly" ? (() => { const l = flyFor(d.slutt.flyInfo); return l ? `Fly ${flyNr(l)}\n${flyNavn(l.fra)} ${l.valgt.dep} til ${flyNavn(l.til)} ${l.valgt.arr}${via(l) ? `\nBytte i ${via(l)}` : ""}` : `Fly fra ${d.slutt.navn}${d.slutt.avgang ? "\nAvgang kl. " + d.slutt.avgang : ""}` })() : (d.slutt.type === "hotell" ? `Hotell: ${d.slutt.navn || "ikke valgt"}` : (d.slutt.navn || "Hotell")), d.slutt.adr || "", x.senest != null ? (x.margin < 0 ? `For sent: må være på flyplassen ${hm(x.senest)} (${dur(-x.margin)} for sent)` : `Må være på flyplassen senest ${hm(x.senest)} · margin ${dur(x.margin)}`) : "", [drive, ferge].filter(Boolean).join("\n")]);
       }
     });
     doc.autoTable({
