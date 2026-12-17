@@ -622,6 +622,7 @@ function byggDager() {
   D.dager = D.dager.filter(d => brukt.has(d.dato) || d.stopp.length || d.start.type !== "hjem");
   D.dager.sort((x, y) => x.dato.localeCompare(y.dato));
   overview = false; active = Math.max(0, D.dager.findIndex(d => d.dato === forste));
+  flyOpen = false; store.set("kk_flyopen", false);   // lukk flypanelet så dagene og møtene vises; «✈ Flyreise» åpner det igjen
   flash(`${ant} ${ant === 1 ? "dag er" : "dager er"} satt opp med fly, transport og hotell. Legg til kundene dag for dag.`);
   change();
 }
@@ -1031,11 +1032,11 @@ function render() {
       <label class="chk"><input type="checkbox" id="plPause" ${D.pause ? "checked" : ""} ${ro}> 30 min pause per 4 t kjøring</label>
       <label title="Brukes når ruteplanen for fergen ikke finnes">Ventetid ferge uten ruteplan <input type="number" id="plFerge" min="0" step="5" value="${+D.fergeVent || 0}" ${ro}> min</label>
     </div>
-    ${flyPanelHtml(ro)}
     <div class="plsum">${D.dager.length} dag${D.dager.length > 1 ? "er" : ""} · ${tot.v} besøk · ${km(tot.km)} · kjøring ${dur(tot.drive)} <span class="status" id="plStatus"></span></div>
     <div class="pltabs" role="tablist"><button type="button" class="chip ovbtn" id="plOverview" aria-pressed="${overview}">Hele ruta</button>${D.dager.map((d, i) => `<button type="button" role="tab" class="chip" data-day="${i}" aria-pressed="${!overview && i === active}"><span class="dot" style="background:${dayColor(i)}"></span>Dag ${i + 1} · ${esc(dato(d.dato))}</button>`).join("")}${readonly ? "" : `<button type="button" class="chip add" id="plAddDay">+ Dag</button>`}</div>
   </div>
   <div class="plbody">
+    ${flyPanelHtml(ro)}
     ${dayHtml(D.dager[active], c, ro)}
     <div class="flash" id="plFlash" hidden></div>
   </div>`;
