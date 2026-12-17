@@ -575,29 +575,79 @@ function dagForDato(dt, startFor) {
   }
   return i;
 }
-function brukLanding(leg, r) {
-  const f = flyplass(leg.til), dt = isoD(r.arr), i = dagForDato(dt), d = plan.data.dager[i];
-  d.start = { type: "fly", flyplass: f[0], navn: f[1], lat: f[2], lon: f[3], kl: hmD(r.arr), transport: (d.start && d.start.transport) || prof().flyTransport || "leiebil", flyInfo: flyTekst(r) };
-  leg.valgt = { txt: flyTekst(r), dep: hmD(r.dep), arr: hmD(r.arr) };
-  overview = false; active = i; flash(`Dag ${i + 1} (${dato(dt)}) starter nå med landing på ${f[1]} kl. ${hmD(r.arr)}.`); change();
+function velgFly(leg, r) {
+  leg.valgt = { txt: flyTekst(r), dep: hmD(r.dep), arr: hmD(r.arr), depDato: isoD(r.dep), arrDato: isoD(r.arr) };
+  scheduleSave(); render();
 }
-function brukAvgang(leg, r) {
-  const f = flyplass(leg.fra), dt = isoD(r.dep), i = dagForDato(dt), d = plan.data.dager[i];
-  d.slutt = { type: "fly", navn: f[1], kode: f[0], lat: f[2], lon: f[3], avgang: hmD(r.dep), transport: (d.slutt && d.slutt.transport) || prof().flyTransport || "leiebil", flyInfo: flyTekst(r) };
-  leg.valgt = { txt: flyTekst(r), dep: hmD(r.dep), arr: hmD(r.arr) };
-  overview = false; active = i; flash(`Dag ${i + 1} (${dato(dt)}) avsluttes nå med flyet fra ${f[1]} kl. ${hmD(r.dep)}.`); change();
+// Opphold i byen mellom to fly: etappe i lander, etappe i+1 drar videre
+function opphold(L, i) {
+  const A = L[i], B = L[i + 1]; if (!B) return null;
+  const fra = (A.valgt && A.valgt.arrDato) || A.dato, til = (B.valgt && B.valgt.depDato) || B.dato;
+  const netter = Math.max(0, Math.round((new Date(til + "T12:00") - new Date(fra + "T12:00")) / 864e5));
+  return { by: A.til, fra, til, netter };
+}
+const hotellNavn = n => String(n || "").replace(/\s+/g, " ").trim();
+function hotellerNaer(kode) {
+  const f = flyplass(kode); if (!f || !hotelAll) return [];
+  return hotelAll.filter(h => h.typ === "hotel" || h.typ === "guest_house" || h.typ === "apartment")
+    .map(h => ({ ...h, km: hav([f[2], f[3]], [h.lat, h.lon]) })).filter(h => h.km < 25)
+    .sort((x, y) => (x.typ === "hotel" ? 0 : 1) - (y.typ === "hotel" ? 0 : 1) || x.km - y.km).slice(0, 25);
+}
+// Lager dagene for reisen ut fra valgte fly, transport og hotell. Kunder legges inn etterpå.
+function byggDager() {
+  const L = flyLegs();
+  const mangler = L.findIndex(x => !x.valgt);
+  if (mangler >= 0) { flash(`Velg fly for etappe ${mangler + 1} først.`); return }
+  const P = prof(), D = plan.data; let forste = null, ant = 0;
+  // fjern tom standarddag som ikke er en del av reisen
+  const brukt = new Set();
+  for (let i = 0; i < L.length - 1; i++) {
+    const A = L[i], B = L[i + 1], o = opphold(L, i), f = flyplass(o.by), tr = A.transport || P.flyTransport || "leiebil", H = A.hotell;
+    for (let k = 0; k <= o.netter; k++) {
+      const dt = addDays(o.fra, k);
+      // Samme dag som forrige by forlates: lander du etter kl. 12, hører dagen til byen du reiser fra,
+      // og oppholdet her starter fra hotellet neste morgen. Lander du før kl. 12, får byen du kommer til dagen.
+      if (k === 0 && brukt.has(dt) && toMin(A.valgt.arr) >= 720) continue;
+      const idx = dagForDato(dt), d = D.dager[idx]; brukt.add(dt);
+      if (k === 0) d.start = { type: "fly", flyplass: f[0], navn: f[1], lat: f[2], lon: f[3], kl: A.valgt.arr, transport: tr, flyInfo: A.valgt.txt };
+      else d.start = H ? { type: "hotell", navn: H.navn, lat: H.lat, lon: H.lon, kl: P.hotellKl || "08:00" } : { type: "hotell", navn: "", lat: null, lon: null, kl: "08:00" };
+      if (k === o.netter) d.slutt = { type: "fly", navn: f[1], kode: f[0], lat: f[2], lon: f[3], avgang: B.valgt.dep, transport: tr, flyInfo: B.valgt.txt };
+      else d.slutt = H ? { type: "hotell", navn: H.navn, lat: H.lat, lon: H.lon, adr: H.adr || "" } : null;
+      if (!forste) forste = dt;
+    }
+  }
+  ant = brukt.size;
+  if (!ant) { flash("Reisen trenger minst to etapper (ut og hjem) for å lage dager."); return }
+  // en tom dag fra en ny rute som ikke hører til reisen, fjernes
+  D.dager = D.dager.filter(d => brukt.has(d.dato) || d.stopp.length || d.start.type !== "hjem");
+  D.dager.sort((x, y) => x.dato.localeCompare(y.dato));
+  overview = false; active = Math.max(0, D.dager.findIndex(d => d.dato === forste));
+  flash(`${ant} ${ant === 1 ? "dag er" : "dager er"} satt opp med fly, transport og hotell. Legg til kundene dag for dag.`);
+  change();
 }
 async function sokEtappe(leg) {
-  flyRes.set(leg.id, { laster: true }); render();
+  leg.vis = true; flyRes.set(leg.id, { laster: true }); render();
   try { flyRes.set(leg.id, { liste: await flySok(leg) }) }
   catch (e) { flyRes.set(leg.id, { feil: e.message || String(e) }) }
   render();
+}
+function oppholdHtml(L, i, ro) {
+  const o = opphold(L, i); if (!o) return "";
+  const A = L[i], f = flyplass(o.by), by = f ? f[1].replace(/ lufthavn.*$/i, "") : o.by, tr = A.transport || prof().flyTransport || "leiebil";
+  if (o.netter > 0 && !hotelAll) loadHotelsNN().then(() => { if (open && flyOpen) render() }).catch(() => { });
+  const H = hotellerNaer(o.by), valgt = A.hotell ? A.hotell.navn : "";
+  return `<div class="flyopph">
+    <div><b>Opphold i ${esc(by)}</b> <span class="mut">${o.netter ? `${esc(dato(o.fra))}–${esc(dato(o.til))} · ${o.netter} ${o.netter === 1 ? "natt" : "netter"}` : `${esc(dato(o.fra))} · samme dag videre`}</span></div>
+    <div class="plrow small wrap">
+      <label>Rundt i byen <select data-flyopp="${A.id}:transport" ${ro}><option value="leiebil" ${tr === "leiebil" ? "selected" : ""}>Leiebil</option><option value="taxi" ${tr === "taxi" ? "selected" : ""}>Drosje</option></select></label>
+      ${o.netter ? `<label>Hotell <select data-flyopp="${A.id}:hotell" ${ro}><option value="">${hotelAll ? "Velg hotell …" : "Laster hoteller …"}</option>${valgt && !H.some(h => hotellNavn(h.navn) === hotellNavn(valgt)) ? `<option value="__valgt" selected>${esc(valgt)}</option>` : ""}${H.map((h, j) => `<option value="${j}" ${hotellNavn(h.navn) === hotellNavn(valgt) ? "selected" : ""}>${esc(h.navn)} · ${h.km.toFixed(1).replace(".", ",")} km</option>`).join("")}</select></label>` : ""}
+    </div></div>`;
 }
 function flyPanelHtml(ro) {
   if (!flyOpen) return "";
   const L = flyLegs(), opt = v => FLYPLASSER.map(f => `<option value="${f[0]}" ${v === f[0] ? "selected" : ""}>${esc(f[1].replace(/ lufthavn.*$/i, ""))} (${f[0]})</option>`).join("");
   const resHtml = leg => {
-    const R = flyRes.get(leg.id); if (!R) return leg.valgt ? `<div class="flyvalgt">Valgt: ${esc(leg.valgt.txt)}</div>` : "";
+    const R = flyRes.get(leg.id); if (!R || (leg.valgt && !leg.vis)) return leg.valgt ? `<div class="flyvalgt">✓ ${esc(leg.valgt.txt)} <button type="button" class="linkbtn" data-flyvis="${leg.id}">Bytt fly</button></div>` : "";
     if (R.laster) return `<div class="status">Søker etter fly …</div>`;
     if (R.feil) return `<div class="status">Fikk ikke søkt: ${esc(R.feil)}</div>`;
     if (!R.liste.length) return `<div class="status">Fant ingen flyforbindelser ${esc(dato(leg.dato))} etter kl. ${esc(leg.etter || "05:00")}. Prøv en annen dato.</div>`;
@@ -605,11 +655,11 @@ function flyPanelHtml(ro) {
         <div class="flytid"><b>${hmD(r.dep)} → ${hmD(r.arr)}</b><span>${dur(r.min)}${r.bytter.length ? ` · ${r.bytter.length} bytte` : " · direkte"}</span></div>
         <div class="flyinfo">${r.legs.map(l => `<span class="flynr">${esc(l.nr)}</span> ${esc(l.fra.replace(/ lufthavn.*$/i, ""))} ${hmD(l.dep)} → ${esc(l.til.replace(/ lufthavn.*$/i, ""))} ${hmD(l.arr)}${l.sel ? ` <span class="mut">${esc(l.sel)}</span>` : ""}`).join("<br>")}
           ${r.bytter.map(b => `<div class="${b.vent < 35 ? "late" : "mut"}">Bytte i ${esc(b.sted)}: ${dur(b.vent)}${b.vent < 35 ? " – kort tid" : ""}</div>`).join("")}</div>
-        ${ro ? "" : `<div class="flyknapp"><button type="button" class="btn sm" data-flyland="${leg.id}:${j}" title="Dagen starter med landing">Start dag ${esc(dato(isoD(r.arr)))}</button><button type="button" class="btn sm" data-flyavg="${leg.id}:${j}" title="Dagen avsluttes på flyplassen">Avslutt dag ${esc(dato(isoD(r.dep)))}</button></div>`}
+        ${ro ? "" : `<div class="flyknapp"><button type="button" class="btn sm ${leg.valgt && leg.valgt.txt === flyTekst(r) ? "pri" : ""}" data-flyvelg="${leg.id}:${j}">${leg.valgt && leg.valgt.txt === flyTekst(r) ? "✓ Valgt" : "Velg dette flyet"}</button></div>`}
       </li>`).join("")}</ul>`;
   };
   return `<div class="flypanel">
-    <div class="mut">Legg inn reisen etappe for etappe og søk. Du får direkte fly og korrespondanser med byttetid. Velg «Start dag» for landingen dagen begynner med, og «Avslutt dag» for flyet du skal rekke. Pris og ledige plasser sjekker du hos flyselskapet.</div>
+    <div class="mut">1) Legg inn reisen og velg fly på hver etappe. 2) Velg leiebil eller drosje og hotell for hvert opphold. 3) «Bygg dagene» setter opp dagene i ruta – deretter legger du til kundene. Pris og ledige plasser sjekker du hos flyselskapet.</div>
     ${ro ? "" : `<div class="plrow small wrap"><label>Hele reisen <input id="flyKjede" placeholder="F.eks. TOS BOO ALF TOS" autocomplete="off"></label><button type="button" class="btn sm" id="flyKjedeBtn">Lag etapper</button></div>`}
     ${L.map((leg, i) => `<div class="flyleg">
       <div class="plrow small wrap"><b>Etappe ${i + 1}</b>
@@ -619,8 +669,8 @@ function flyPanelHtml(ro) {
         <label>etter <input type="time" data-flyf="${leg.id}:etter" value="${esc(leg.etter || "05:00")}" ${ro}></label>
         <button type="button" class="btn sm pri" data-flysok="${leg.id}">Søk</button>
         ${ro ? "" : `<button type="button" class="btn sm" data-flydel="${leg.id}" aria-label="Fjern etappen">×</button>`}</div>
-      ${resHtml(leg)}</div>`).join("")}
-    ${ro ? "" : `<button type="button" class="btn sm" id="flyAdd">+ Etappe</button>`}
+      ${resHtml(leg)}</div>${oppholdHtml(L, i, ro)}`).join("")}
+    ${ro ? "" : `<div class="plrow small wrap"><button type="button" class="btn sm" id="flyAdd">+ Etappe</button>${L.length > 1 ? `<button type="button" class="btn pri" id="flyBygg" ${L.some(x => !x.valgt) ? `title="Velg fly på alle etappene først"` : ""}>Bygg dagene</button>` : ""}</div>`}
     <div class="dsrc mut">Rutetider: Entur (Avinor). Viser planlagte tider; sjekk forsinkelser og innsjekk på reisedagen.</div>
   </div>`;
 }
@@ -636,8 +686,15 @@ function bindFly() {
   });
   document.querySelectorAll("#planner [data-flydel]").forEach(b => b.onclick = () => { const i = L.findIndex(x => x.id === b.dataset.flydel); if (i >= 0) { flyRes.delete(L[i].id); L.splice(i, 1); scheduleSave(); render() } });
   const hent = v => { const [id, j] = v.split(":"), leg = finn(id), R = flyRes.get(id); return leg && R && R.liste ? [leg, R.liste[+j]] : [] };
-  document.querySelectorAll("#planner [data-flyland]").forEach(b => b.onclick = () => { const [leg, r] = hent(b.dataset.flyland); if (r) brukLanding(leg, r) });
-  document.querySelectorAll("#planner [data-flyavg]").forEach(b => b.onclick = () => { const [leg, r] = hent(b.dataset.flyavg); if (r) brukAvgang(leg, r) });
+  document.querySelectorAll("#planner [data-flyvelg]").forEach(b => b.onclick = () => { const [leg, r] = hent(b.dataset.flyvelg); if (r) { leg.vis = false; velgFly(leg, r) } });
+  document.querySelectorAll("#planner [data-flyvis]").forEach(b => b.onclick = () => { const leg = finn(b.dataset.flyvis); if (!leg) return; leg.vis = true; if (flyRes.has(leg.id)) render(); else sokEtappe(leg) });
+  document.querySelectorAll("#planner [data-flyopp]").forEach(el => el.onchange = () => {
+    const [id, f] = el.dataset.flyopp.split(":"), i = L.findIndex(x => x.id === id), leg = L[i]; if (!leg) return;
+    if (f === "transport") leg.transport = el.value;
+    if (f === "hotell") { if (el.value === "") delete leg.hotell; else if (el.value !== "__valgt") { const h = hotellerNaer(leg.til)[+el.value]; if (h) leg.hotell = { navn: h.navn, lat: h.lat, lon: h.lon, adr: h.adr || "" } } }
+    scheduleSave(); render();
+  });
+  if ($("flyBygg")) $("flyBygg").onclick = byggDager;
   if ($("flyAdd")) $("flyAdd").onclick = () => {
     const last = L[L.length - 1], f0 = plan.data.dager[0];
     L.push(last ? nyEtappe(last.til, last.fra, addDays(last.dato, 1)) : nyEtappe("TOS", "BOO", (f0 && f0.dato) || addDays(isoD(new Date()), 1)));
