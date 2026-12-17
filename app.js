@@ -239,6 +239,95 @@ function applyFix0(c) {
 
 /* VBL-medlem: logo fra vbl.no, med tekstmerke som reserve hvis bildet ikke lastes */
 const VBL_IKON = `<a class="vblmerke" href="https://www.vbl.no/medlemsoversikt/" target="_blank" rel="noopener" title="Medlem i Ventilasjons- og blikkenslagerbedriftenes landsforbund (VBL)"><img src="img/vbl.png" alt="VBL-medlem" width="37" height="22" onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'vbltxt',textContent:'VBL'}))"></a>`;
+/* ---------------- besøksnotater og bilder (public.kunde_notat + privat bøtte «kundebilder») ---------------- */
+const NOTAT_UTKAST = k => "kk_notat_utkast:" + k;
+let notatBilder = [];   // bilder valgt, ikke lagret ennå: { blob, url }
+const navnFraEpost = e => String(e || "").split("@")[0].split(/[._-]/).filter(Boolean).map(w => w[0].toUpperCase() + w.slice(1)).join(" ");
+// Krymp bildet før opplasting: maks 1600 px, JPEG ~0,82 (typisk 200–500 kB i stedet for flere MB)
+async function krympBilde(fil) {
+  const bmp = await createImageBitmap(fil).catch(() => null);
+  if (!bmp) return fil;
+  const sk = Math.min(1, 1600 / Math.max(bmp.width, bmp.height)), cv = document.createElement("canvas");
+  cv.width = Math.round(bmp.width * sk); cv.height = Math.round(bmp.height * sk);
+  cv.getContext("2d").drawImage(bmp, 0, 0, cv.width, cv.height);
+  return await new Promise(r => cv.toBlob(b => r(b || fil), "image/jpeg", .82));
+}
+async function visNotater(c) {
+  const el = () => st.sel === c.k ? $("dNotat") : null;
+  if (!el()) return;
+  notatBilder.forEach(b => URL.revokeObjectURL(b.url)); notatBilder = [];
+  let utkast = ""; try { utkast = localStorage.getItem(NOTAT_UTKAST(c.k)) || "" } catch (e) { }
+  el().innerHTML = `<div class="sub">Besøksnotater</div>
+    <form id="notatForm" class="notatform">
+      <textarea id="notatTekst" rows="3" maxlength="5000" placeholder="Skriv notat fra besøket …">${esc(utkast)}</textarea>
+      <div class="notatbilder" id="notatNye"></div>
+      <div class="acts">
+        <label class="btn" title="Ta bilde eller velg fra bilder">📷 Bilde<input type="file" id="notatFil" accept="image/*" capture="environment" multiple hidden></label>
+        <button class="btn pri" type="submit" id="notatLagre">Lagre notat</button>
+        <span class="status" id="notatMsg" role="status"></span>
+      </div>
+    </form>
+    <div id="notatListe"><div class="status">Henter notater …</div></div>`;
+  const tekst = $("notatTekst");
+  tekst.oninput = () => { try { localStorage.setItem(NOTAT_UTKAST(c.k), tekst.value) } catch (e) { } };
+  const visNye = () => { const n = $("notatNye"); if (!n) return; n.innerHTML = notatBilder.map((b, i) => `<span class="nb"><img src="${b.url}" alt="Nytt bilde ${i + 1}"><button type="button" data-fjern="${i}" aria-label="Fjern bildet">×</button></span>`).join("");
+    n.querySelectorAll("[data-fjern]").forEach(x => x.onclick = () => { const [b] = notatBilder.splice(+x.dataset.fjern, 1); URL.revokeObjectURL(b.url); visNye() }) };
+  $("notatFil").onchange = async e => {
+    const filer = [...e.target.files].slice(0, 12 - notatBilder.length); e.target.value = "";
+    $("notatMsg").textContent = "Klargjør bilder …";
+    for (const f of filer) { const blob = await krympBilde(f); notatBilder.push({ blob, url: URL.createObjectURL(blob) }) }
+    $("notatMsg").textContent = ""; visNye();
+  };
+  $("notatForm").onsubmit = async ev => {
+    ev.preventDefault();
+    const t = tekst.value.trim(); if (!t && !notatBilder.length) { $("notatMsg").textContent = "Skriv et notat eller legg ved et bilde."; return }
+    $("notatLagre").disabled = true; $("notatMsg").textContent = notatBilder.length ? `Laster opp ${notatBilder.length} bilde${notatBilder.length > 1 ? "r" : ""} …` : "Lagrer …";
+    const stier = [];
+    try {
+      for (const b of notatBilder) {
+        const sti = `${c.k}/${crypto.randomUUID()}.jpg`;
+        const { error } = await sb.storage.from("kundebilder").upload(sti, b.blob, { contentType: "image/jpeg", upsert: false });
+        if (error) throw error; stier.push(sti);
+      }
+      const { error } = await sb.from("kunde_notat").insert({ kundenr: c.k, tekst: t, bilder: stier });
+      if (error) throw error;
+    } catch (e) {
+      if (stier.length) sb.storage.from("kundebilder").remove(stier).catch(() => { });
+      if ($("notatMsg")) { $("notatMsg").textContent = "Kunne ikke lagre: " + (e.message || e); $("notatLagre").disabled = false }
+      return;
+    }
+    try { localStorage.removeItem(NOTAT_UTKAST(c.k)) } catch (e) { }
+    if (st.sel === c.k) visNotater(c);
+  };
+  hentNotater(c);
+}
+async function hentNotater(c) {
+  const { data, error } = await sb.from("kunde_notat").select("id,tekst,bilder,laget_av,laget").eq("kundenr", c.k).order("laget", { ascending: false }).limit(50);
+  const L = () => st.sel === c.k ? $("notatListe") : null;
+  if (!L()) return;
+  if (error) { L().innerHTML = `<div class="status">Kunne ikke hente notater: ${esc(error.message)}</div>`; return }
+  if (!data.length) { L().innerHTML = `<div class="status">Ingen notater ennå.</div>`; return }
+  const alle = data.flatMap(n => n.bilder || []);
+  let url = {};
+  if (alle.length) { const { data: su } = await sb.storage.from("kundebilder").createSignedUrls(alle, 3600); (su || []).forEach(x => { if (x.signedUrl) url[x.path] = x.signedUrl }) }
+  if (!L()) return;
+  const meg = ME && ME.epost, leder = ME && /admin|leder/.test(ME.rolle || "");
+  L().innerHTML = `<ul class="notatliste">${data.map(n => `<li>
+      <div class="nhode"><b>${new Date(n.laget).toLocaleString("nb-NO", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })}</b> · ${esc(n.laget_av === meg && ME.navn ? ME.navn : navnFraEpost(n.laget_av))}
+        ${n.laget_av === meg || leder ? `<button type="button" class="linkbtn" data-slett="${n.id}">Slett</button>` : ""}</div>
+      ${n.tekst ? `<div class="ntekst">${esc(n.tekst)}</div>` : ""}
+      ${(n.bilder || []).length ? `<div class="notatbilder">${n.bilder.map(p => url[p] ? `<a href="${esc(url[p])}" target="_blank" rel="noopener"><img src="${esc(url[p])}" alt="Bilde fra besøket" loading="lazy"></a>` : "").join("")}</div>` : ""}
+    </li>`).join("")}</ul>`;
+  L().querySelectorAll("[data-slett]").forEach(b => b.onclick = async () => {
+    if (b.dataset.arm !== "1") { b.dataset.arm = "1"; b.textContent = "Trykk igjen for å slette"; return }
+    const n = data.find(x => x.id === b.dataset.slett);
+    const { error } = await sb.from("kunde_notat").delete().eq("id", n.id);
+    if (error) { b.textContent = "Kunne ikke slette"; return }
+    if ((n.bilder || []).length) sb.storage.from("kundebilder").remove(n.bilder).catch(() => { });
+    hentNotater(c);
+  });
+}
+
 /* ---------------- kundens nettside (public.kunde_nettside, deles med kollegaer i samme område) ---------------- */
 const WEB = {};
 document.addEventListener("kk:nettside", e => { delete WEB[e.detail] });
@@ -485,6 +574,13 @@ function initMap() {
   });
   map.on("popupopen", e => e.popup.getElement().querySelectorAll("button[data-k]").forEach(b => b.onclick = () => { map.closePopup(); pickCustomer(b.dataset.k) }));
   window.addEventListener("resize", () => map.invalidateSize());
+  // Trykk utenfor kundekortet lukker det (kartet håndteres over, så dra i kartet ikke lukker)
+  document.addEventListener("pointerdown", e => {
+    const d = $("detail"); if (!d || d.hidden) return;
+    const t = e.target;
+    if (d.contains(t) || t.closest(".leaflet-container, .row, .leaflet-marker-icon, .leaflet-interactive, .lightbox")) return;
+    closeDetail();
+  }, true);
 }
 function komStyle(f) {
   const hit = st.reg.size > 0 && st.reg.has(GEO.regmap[f.properties.kommunenummer]);
@@ -563,6 +659,7 @@ function select(k, pan = true) {
     </dl>
     <div><div class="bar" title="Profil ${share} %"><span style="width:${share}%"></span><span style="width:${100 - share}%"></span></div>
       <div class="barlbl"><span>Profil ${kr(c.p)}</span><span>Ventilasjon ${kr(c.v)}</span></div></div>
+    <section class="notater" id="dNotat" aria-label="Besøksnotater"></section>
     ${c.lat == null ? `<div class="box warn">Kunden mangler sted og vises ikke i kartet. Legg inn poststed under, så ser alle kunden i kartet.</div>` :
       rett ? `<div class="box warn">Sted satt av ${esc(rett.endret_av)}. Plassert midt i ${esc(c.ps)}.</div>` :
       c.pr === "adresse" ? `<div class="status">Adresse fra ${esc(c.akilde || "register")}${c.orgnr ? `, org.nr. ${esc(c.orgnr)}` : ""}${c.asikk && c.asikk !== "høy" ? ` · sikkerhet ${esc(c.asikk)}` : ""}.</div>` :
@@ -606,6 +703,7 @@ function select(k, pan = true) {
   $("detail").hidden = false;
   $("dx").onclick = closeDetail;
   visNettside(c);
+  visNotater(c);
   // Proff kjenner selskapet, ikke alltid avdelingen: slå opp morselskapet i Enhetsregisteret og oppdater lenken
   if (c.orgnr && $("dProff")) fetch("https://data.brreg.no/enhetsregisteret/api/underenheter/" + c.orgnr).then(r => r.ok ? r.json() : null).then(u => {
     const el = $("dProff"); if (el && u && u.overordnetEnhet && st.sel === c.k) el.href = "https://www.proff.no/bransjesøk?q=" + u.overordnetEnhet;

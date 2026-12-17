@@ -952,8 +952,11 @@ function drawPlan() {
       const bg = it.kind === "kunde" ? col : dark;
       const label = it.n;
       const cls = it.kind === "start" ? "pn start" : it.kind === "slutt" ? "pn end" : it.kind === "avtale" ? "pn avt" : "pn";
-      L.marker(it.pt, { icon: L.divIcon({ className: "", html: `<div class="${cls}${overview ? " ov" : ""}" style="${overview ? `background:${bg};color:#fff` : ""}">${label}</div>`, iconSize: null, iconAnchor: [16, 14] }), zIndexOffset: 1000 + (act ? 100 : 0), interactive: false })
-        .addTo(planLayer);
+      const kunde = it.kind === "kunde" && it.st && it.st.k && !it.st.virtuell;
+      const mk = L.marker(it.pt, { icon: L.divIcon({ className: "", html: `<div class="${cls}${overview ? " ov" : ""}${kunde ? " klikk" : ""}" style="${overview ? `background:${bg};color:#fff` : ""}" ${kunde ? `title="Åpne kundekortet"` : ""}>${label}</div>`, iconSize: null, iconAnchor: [16, 14] }), zIndexOffset: 1000 + (act ? 100 : 0), interactive: kunde });
+      // Besøk i ruta: trykk åpner kundekortet som vindu i kartet
+      if (kunde) mk.on("click", () => KK().select(it.st.k));
+      mk.addTo(planLayer);
     });
   });
 }
